@@ -13,58 +13,78 @@
 """Lyse analysis API
 """
 
-from lyse.dataframe_utilities import get_series_from_shot as _get_singleshot
-from labscript_utils.dict_diff import dict_diff
-import os
-import socket
 import pickle as pickle
-import inspect
+from pathlib import Path
 import sys
-import threading
+import functools
+import contextlib
+import warnings
 
 import labscript_utils.h5_lock, h5py
-from labscript_utils.labconfig import LabConfig
 import pandas
-from numpy import array, ndarray, where
-import types
+import numpy as np
 
 from .__version__ import __version__
 
 from labscript_utils import dedent
 from labscript_utils.ls_zprocess import zmq_get
+from labscript_utils.dict_diff import dict_diff
 
 from labscript_utils.properties import get_attributes, get_attribute, set_attributes
-LYSE_DIR = os.path.dirname(os.path.realpath(__file__))
+from labscript_utils.shot_utils import get_shot_globals
 
-# If running stand-alone, and not from within lyse, the below two variables
-# will be as follows. Otherwise lyse will override them with spinning_top =
-# True and path <name of hdf5 file being analysed>:
-spinning_top = False
-# data to be sent back to the lyse GUI if running within lyse
-_updated_data = {}
-# dictionary of plot id's to classes to use for Plot object
-_plot_classes = {}
-# A fake Plot object to subclass if we are not running in the GUI
-Plot=object
-# An empty dictionary of plots (overwritten by the analysis worker if running within lyse)
-plots = {}
-# A threading.Event to delay the 
-delay_event = threading.Event()
-# a flag to determine whether we should wait for the delay event
-_delay_flag = False
+# lyse imports
+import lyse.dataframe_utilities
+import lyse.utils
 
-# get port that lyse is using for communication
-try:
-    _labconfig = LabConfig(required_params={"ports": ["lyse"]})
-    _lyse_port = int(_labconfig.get('ports', 'lyse'))
-except Exception:
-    _lyse_port = 42519
+# Import this way so LYSE_DIR is exposed when someone does import lyse or from lyse import *
+from lyse.utils import LYSE_DIR
+from lyse.utils.worker import register_plot_class, delay_results_return, figure_to_clipboard
 
-if len(sys.argv) > 1:
+__all__ = [
+    # interacting with lyse internals
+    'LYSE_DIR',
+    'register_plot_class',
+    'delay_results_return',
+    'figure_to_clipboard',
+    # lyse analysis API objects, which the lazy loader below reads from
+    # lyse.utils.worker so that star imports see the values set by the analysis
+    # subprocess
+    'path',
+    'spinning_top',
+    'Plot',
+    'plots',
+    'routine_storage',
+    'data',
+    'globals_diff',
+    'open_file',
+    'Run',
+    'Sequence',
+]
+
+if len(sys.argv) > 1 and h5py.is_hdf5(sys.argv[1]):
+    warnings.warn("Running standalone single-shot lyse scripts is deprecated. "
+                  "If you need this feature, let the developers know so it is not removed.",
+                  FutureWarning)
     path = sys.argv[1]
-else:
-    path = None
 
+if 'sphinx' in sys.modules:
+    # building docs, define path with docstring here so docs knows it's present
+    path = None
+    """Links to :attr:`lyse.utils.worker.path` which contains hdf5 filepath to be analysed.
+    
+    Automatically populated by the lyse GUI.
+    Can be passed as a command line argument, but this behavior is deprecated.
+    """
+
+# These names are read from lyse.utils.worker on each access, so that the values set by
+# the analysis subprocess are seen.
+def __getattr__(name):
+    if name in ('path', 'spinning_top', 'Plot', 'plots', 'delay_event'):
+        import lyse.utils.worker
+        return getattr(lyse.utils.worker, name)
+    else:
+        raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
 
 class _RoutineStorage(object):
     """An empty object that analysis routines can store data in. It will
@@ -76,9 +96,18 @@ class _RoutineStorage(object):
     these cases."""
 
 routine_storage = _RoutineStorage()
+"""An empty object that analysis routines can store data in.
+
+It will persist from one run of an analysis routine to the next when the routine
+is being run from within lyse. No attempt is made to store data to disk,
+so if the routine is run multiple times from the command line instead of
+from lyse, or the lyse analysis subprocess is restarted, data will not be
+retained. An alternate method should be used to store data if desired in
+these cases."""
 
 
-def data(filepath=None, host='localhost', port=_lyse_port, timeout=5, n_sequences=None, filter_kwargs=None):
+def data(filepath=None, host='localhost', port=lyse.utils.LYSE_PORT, timeout=5, n_sequences=None, filter_kwargs=None,
+         columns=None):
     """Get data from the lyse dataframe or a file.
     
     This function allows for either extracting information from a run's hdf5
@@ -87,14 +116,15 @@ def data(filepath=None, host='localhost', port=_lyse_port, timeout=5, n_sequence
     `filepath` is not provided then the dataframe in lyse, or a portion of it,
     will be returned.
     
-    Often only part of the lyse dataframe is needed, so the `n_sequences` and
-    `filter_kwargs` arguments provide ways to restrict what parts of the lyse
-    dataframe are returned. The dataframe can be quite large, so only requesting
-    a small part of it can speed up the execution of `lyse.data()` noticeably.
-    Setting `n_sequences` makes this function return only the rows of the lyse
-    dataframe that correspond to the `n_sequences` most recent sequences, where
-    one sequence corresponds to one call to engage in runmanager. Additionally,
-    the `Dataframe.filter()` method can be called on the dataframe before it is
+    Often only part of the lyse dataframe is needed, so the `n_sequences`,
+    `columns` and `filter_kwargs` arguments provide ways to restrict what parts of
+    the lyse dataframe are returned. The dataframe can be quite large, so only
+    requesting a small part of it can speed up the execution of `lyse.data()`
+    noticeably. Setting `n_sequences` makes this function return only the rows of
+    the lyse dataframe that correspond to the `n_sequences` most recent sequences,
+    where one sequence corresponds to one call to engage in runmanager. Setting
+    `columns` makes it return only the named columns. Additionally, the
+    `Dataframe.filter()` method can be called on the dataframe before it is
     transmitted, and the arguments specified in `filter_kwargs` are passed to
     that method.
 
@@ -129,13 +159,25 @@ def data(filepath=None, host='localhost', port=_lyse_port, timeout=5, n_sequence
             then `Dataframe.filter()` will not be called. See
             :meth:`pandas:pandas.DataFrame.filter` for more information.
             Defaults to `None`.
+        columns (list, optional): The names of the columns to return. A name is
+            a string, or a tuple of strings for a column with a hierarchical
+            name, such as `('fit', 'amplitude')`. A name does not need the empty
+            strings that pad the column names of the dataframe to the same
+            length. A name that is not the name of a column selects every column
+            with a name that begins with it, so that `'fit'` selects all the
+            results saved by an analysis routine named `fit`. The columns used
+            as the index of the rows are always included. The columns are
+            returned sorted by name. If set to `None`, then all columns are
+            returned. Defaults to `None`.
 
     Raises:
         ValueError: If `n_sequences` isn't `None` or a nonnegative integer, then
             a `ValueError` is raised. Note that no `ValueError` is raised if
             `n_sequences` is greater than the number of sequences available. In
             that case as all available sequences are returned, i.e. the entire
-            lyse dataframe is returned.
+            lyse dataframe is returned. A `ValueError` is also raised if
+            `columns` isn't `None` or a list or tuple of names.
+        KeyError: If a name in `columns` names no columns of the dataframe.
 
     Returns:
         :obj:`pandas:pandas.DataFrame` or :obj:`pandas:pandas.Series`: If
@@ -144,7 +186,7 @@ def data(filepath=None, host='localhost', port=_lyse_port, timeout=5, n_sequence
         the lyse dataframe, or a subset of it, is returned.
     """    
     if filepath is not None:
-        return _get_singleshot(filepath)
+        return lyse.dataframe_utilities.get_series_from_shot(filepath)
     else:
         if n_sequences is not None:
             if not (type(n_sequences) is int and n_sequences >= 0):
@@ -156,56 +198,41 @@ def data(filepath=None, host='localhost', port=_lyse_port, timeout=5, n_sequence
                 msg = """filter must be None or a dictionary but was 
                     {filter_kwargs}.""".format(filter_kwargs=filter_kwargs)
                 raise ValueError(dedent(msg))
+        if columns is not None:
+            if not isinstance(columns, (list, tuple)) or not all(
+                isinstance(name, str)
+                or (isinstance(name, tuple) and all(isinstance(part, str) for part in name))
+                for name in columns
+            ):
+                msg = """columns must be None or a list of strings and tuples of
+                    strings but was {columns}.""".format(columns=columns)
+                raise ValueError(dedent(msg))
 
         # Allow sending 'get dataframe' (without the enclosing list) if
-        # n_sequences and filter_kwargs aren't provided. This is for backwards
-        # compatability in case the server is running an outdated version of
-        # lyse.
-        if n_sequences is None and filter_kwargs is None:
+        # n_sequences and filter_kwargs aren't provided, and the command without
+        # columns if they are not provided. This is for backwards compatibility in
+        # case the server is running an outdated version of lyse.
+        if n_sequences is None and filter_kwargs is None and columns is None:
             command = 'get dataframe'
-        else:
+        elif columns is None:
             command = ('get dataframe', n_sequences, filter_kwargs)
+        else:
+            command = ('get dataframe', n_sequences, filter_kwargs, list(columns))
         df = zmq_get(port, host, command, timeout)
         if isinstance(df, str) and df.startswith('error: operation not supported'):
             # Sending a tuple for command to an outdated lyse servers causes it
             # to reply with an error message.
-            msg = """The lyse server does not support n_sequences or filter_kwargs.
-                Call this function without providing those arguments to communicate
-                with this server, or upgrade the version of lyse running on the
-                server."""
+            msg = """The lyse server does not support n_sequences, filter_kwargs or
+                columns. Call this function without providing those arguments to
+                communicate with this server, or upgrade the version of lyse running
+                on the server."""
             raise ValueError(dedent(msg))
         # Ensure conversion to multiindex is done, which needs to be done here
         # if the server is running an outdated version of lyse.
-        _rangeindex_to_multiindex(df, inplace=True)
+        lyse.dataframe_utilities.rangeindex_to_multiindex(df, inplace=True)
         return df
 
-def _rangeindex_to_multiindex(df, inplace):
-    if isinstance(df.index, pandas.MultiIndex):
-        # The dataframe has already been converted.
-        return df
-    try:
-        padding = ('',)*(df.columns.nlevels - 1)
-        try:
-            integer_indexing = _labconfig.getboolean('lyse', 'integer_indexing')
-        except (LabConfig.NoOptionError, LabConfig.NoSectionError):
-            integer_indexing = False
-        if integer_indexing:
-            out = df.set_index(['sequence_index', 'run number', 'run repeat'], inplace=inplace, drop=False)
-            # out is None if inplace is True, and is the new dataframe is inplace is False.
-            if not inplace:
-                df = out
-        else:
-            out = df.set_index([('sequence',) + padding,('run time',) + padding], inplace=inplace, drop=False)
-            if not inplace:
-                df = out
-            df.index.names = ['sequence', 'run time']
-    except KeyError:
-        # Empty DataFrame or index column not found, so fall back to RangeIndex instead
-        pass
-    df.sort_index(inplace=True)
-    return df
-
-def globals_diff(run1, run2, group=None):
+def globals_diff(run1, run2):
     """Take a diff of the globals between two runs.
 
     Uses the :obj:`labscript-utils:dict_diff` function.
@@ -213,16 +240,61 @@ def globals_diff(run1, run2, group=None):
     Args:
         run1 (:obj:`Run`): First Run to compare.
         run2 (:obj:`Run`): Second Run to compare.
-        group (str, optional): When `None` (default), compare all groups.
-            Otherwise, only compare globals in `group`.
 
     Returns:
         dict: Dictionary of differences between globals in the form `key:[val1,val2]`
         pairs. Keys unique to either dictionary are returned as `key:[val1,'-']` or
         `key:['-',val2]`.
     """
-    return dict_diff(run1.get_globals(group), run2.get_globals(group))
+    return dict_diff(run1.get_globals(), run2.get_globals())
  
+def open_file(mode):
+    """Decorator for lyse functions to allow using previously opened file with context manager.
+    
+    If multiple read/write operations happen on a Run in a single shot,
+    opening the h5file once via the context manager `open`
+    can speed up the analysis execution time by limiting the number of times
+    the file must be opened/closed.
+
+    Note that an opened :class:`h5py:h5py.File` can only be in modes `'r'` or `'r+'`.
+    All other mode opening options differ in file creation logic only.
+    In particular, all mode opening options except `'r'` are considered
+    `'r+'` once the file is open.
+
+    Args:
+        mode (str): which :class:`h5py:h5py.File` mode to open the h5 file with.
+            Must be 'r', 'a', 'r+', 'w', 'w-', or 'x'.
+            Lyse typically only uses 'r' and 'r+'.
+
+    Returns:
+        Decorator for :class:`~.Run` methods that need to read/write the shot file
+
+    Raises:
+        PermissionError: If the Run is set as read-only but a write mode is requested
+    """
+    def decorator_open_file(func):
+        @functools.wraps(func)
+        def wrapper(self, *args, **kwargs):
+
+            if self.no_write and mode != 'r':
+                msg = f'Cannot perform operation {func.__name__:s}; this run is read-only'
+                raise PermissionError(msg)
+
+            if self.h5_file is None:
+                with self.open(mode):
+                    return func(self, *args, **kwargs)
+            else:
+                if (self.h5_file.mode == 'r') and (mode != 'r'):
+                    msg = (f"Cannot perform operation {func.__name__:s}; "
+                        + f"requested mode {mode:s} not compatible with "
+                        + f"h5_file's mode {self.h5_file.mode:s}")
+                    raise PermissionError(msg)
+                else:
+                    return func(self, *args, **kwargs)
+            
+        return wrapper
+    return decorator_open_file
+
 class Run(object):
     """A class for saving/retrieving data to/from a shot's hdf5 file.
 
@@ -240,52 +312,19 @@ class Run(object):
     def __init__(self,h5_path,no_write=False):
         self.__h5_path = h5_path
         self.__no_write = no_write
+        self.__h5_file = None
         self.__group = None
         if not self.no_write:
             self._create_group_if_not_exists(h5_path, '/', 'results')
                      
-        try:
-            if not self.no_write:
-                # The group where this run's results will be stored in the h5
-                # file will be the name of the python script which is
-                # instantiating this Run object. Iterate from innermost caller
-                # to outermost. The name of the script will be one frame in
-                # from analysis_subprocess.py.
-                analysis_subprocess_path = os.path.join(
-                    LYSE_DIR,
-                    'analysis_subprocess.py',
-                )
-                group = None
-                inner_frame = inspect.currentframe()
-                inner_path = self._frame_to_path(inner_frame)
-                inner_file_name = self._path_to_file_name(inner_path)
-                while group is None:
-                    # self._frame_to_path() will raise a KeyError if this loop
-                    # reaches the outermost caller.
-                    outer_frame = inner_frame.f_back
-                    outer_path = self._frame_to_path(outer_frame)
-                    outer_file_name = self._path_to_file_name(outer_path)
-                    if outer_path == analysis_subprocess_path:
-                        group = inner_file_name
-                    inner_frame = outer_frame
-                    inner_path = outer_path
-                    inner_file_name = outer_file_name
-                self.set_group(group)
-        except KeyError:
-            # sys.stderr.write('Warning: to write results, call '
-            # 'Run.set_group(groupname), specifying the name of the group '
-            # 'you would like to save results to. This normally comes from '
-            # 'the filename of your script, but since you\'re in interactive '
-            # 'mode, there is no script name.\n')
-            pass
-
-    def _frame_to_path(self, frame):
-        path = frame.f_globals['__file__']
-        return path
-
-    def _path_to_file_name(self, path):
-        file_name = os.path.basename(path).split('.py')[0]
-        return file_name
+        # The group where this run's results will be stored in the h5 file will be the
+        # name of the python script which is instantiating this Run object. If the user
+        # is running interactively or in an unusual environment such that the __main__
+        # module isn't in sys.modules or doesn't have a non-None __file__ attribute,
+        # then self.group will not be set.
+        main_module_path = getattr(sys.modules.get('__main__'), '__file__', None)
+        if not self.no_write and main_module_path is not None:
+            self.set_group(Path(main_module_path).stem)
 
     @property
     def h5_path(self):
@@ -296,6 +335,86 @@ class Run(object):
     def no_write(self):
         """bool: The value provided for `no_write` during instantiation."""
         return self.__no_write
+    
+    @property
+    def h5_file(self):
+        """h5py.File: opened h5py file handle for the shot"""
+        return self.__h5_file
+    
+    @contextlib.contextmanager
+    def open(self, mode):
+        """Context manager to open the Run's h5 file for successive reads/writes.
+
+        Supports all h5 modes, though only `'r'` and `'r+'`/`'a'` are typically
+        used within lyse itself.
+
+        Args:
+            mode (str): which :class:`h5py:h5py.File` mode to open the h5 file with.
+                Must be 'r', 'a', 'r+', 'w', 'w-', or 'x'.
+                Lyse typically only uses 'r' and 'r+'.
+
+        Yields:
+            :class:`~.Run`: Handle to opened `Run` object.
+
+        Raises:
+            PermissionError: If the Run is set as read-only but a write mode is requested
+
+        Examples:
+            
+            Trivial example that selectively opens the file during analysis.
+            For better performance, it would be better to combine
+            these two openings into one.
+
+            >>> from lyse import Run, path
+            >>> shot = Run(path)
+            >>> with shot.open('r'):
+            >>>     # shot processing that requires reads/writes
+            >>>     _, vals = shot.get_trace('my_trace')
+            >>> with shot.open('r+'):
+            >>>     results = vals**2
+            >>>     shot.save_result_array('my_result', results)
+            >>>     _, vals2 = shot.get_trace('my_other_trace')
+            >>>     shot.save_result('my_result2', vals2.mean())
+            >>> # Shot processing that doesn't require h5 reads/writes
+            >>> print(f'Max of results is {results.max():.3f}')
+            Max of results is 5.003
+
+            Open and create the shot handle for the whole analysis
+            in a single line.
+
+            >>> from lyse import Run, path
+            >>> with Run(path).open('r+') as shot:
+            >>>     # shot processing that requires reads/writes
+            >>>     t, vals = shot.get_trace('my_trace')
+            >>>     results = vals**2
+            >>>     shot.save_result_array('my_result', results)
+            >>>     # Shot processing that doesn't require h5 reads/writes
+            >>>     # could be outside the context
+            >>>     print(f'Max of results is {results.max():.3f}')
+            Max of results is 5.003
+
+        """
+
+        # ensure no_write is respected
+        if self.no_write and mode != 'r':
+            msg = 'Cannot open file with a write mode; this run is read-only'
+            raise PermissionError(msg)
+            
+        # check if file is already open, do nothing if modes compatible
+        if self.__h5_file is not None:
+            # ensure no-write is respected
+            if (self.__h5_file.mode == 'r') and (mode != 'r'):
+                msg = 'Cannot open file with a write mode; this run is read-only'
+                raise PermissionError(msg)
+            yield self
+            return
+        
+        with h5py.File(self.h5_path, mode) as f:
+            self.__h5_file = f
+            try:
+                yield self
+            finally:
+                self.__h5_file = None
 
     @property
     def group(self):
@@ -326,7 +445,7 @@ class Run(object):
         the file is actually written to."""
         create_group = False
         with h5py.File(h5_path, 'r') as h5_file:
-            if not groupname in h5_file[location]:
+            if groupname not in h5_file[location]:
                 create_group = True
         if create_group:
             if self.no_write:
@@ -356,6 +475,7 @@ class Run(object):
         self._create_group_if_not_exists(self.h5_path, '/results', groupname)
         self.__group = groupname
 
+    @open_file('r')
     def trace_names(self):
         """Return a list of all saved data traces in Run.
 
@@ -365,12 +485,12 @@ class Run(object):
         Returns:
             list: List of keys in the h5 file's `'/data/traces/'` group.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            try:
-                return list(h5_file['data']['traces'].keys())
-            except KeyError:
-                return []
-                
+        try:
+            return list(self.h5_file['data']['traces'].keys())
+        except KeyError:
+            return []
+
+    @open_file('r')                
     def get_attrs(self, group):
         """Returns all attributes of the specified group as a dictionary.
 
@@ -383,16 +503,18 @@ class Run(object):
         Returns:
             dict: Dictionary of attributes.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not group in h5_file:
-                raise Exception('The group \'%s\' does not exist'%group)
-            return get_attributes(h5_file[group])
+        if group not in self.h5_file:
+            raise Exception('The group \'%s\' does not exist'%group)
+        return get_attributes(self.h5_file[group])
 
-    def get_trace(self,name):
+    @open_file('r')
+    def get_trace(self, name, raw_data=False):
         """Return the saved data trace `name`.
         
         Args:
             name (str): Name of saved data trace to get.
+            raw_data (bool, optional): option to return the h5_data directly 
+                without interpreting it as a 2-D time trace.
 
         Raises:
             Exception: If `name` trace does not exist.
@@ -401,14 +523,20 @@ class Run(object):
             :obj:`numpy:numpy.ndarray`: Returns 2-D timetrace of times `'t'`
             and values `'values'`.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not name in h5_file['data']['traces']:
-                raise Exception('The trace \'%s\' does not exist'%name)
-            trace = h5_file['data']['traces'][name]
-            return array(trace['t'],dtype=float),array(trace['values'],dtype=float)         
+        if name not in self.h5_file['data']['traces']:
+            raise Exception('The trace \'%s\' does not exist'%name)
+        trace = self.h5_file['data']['traces'][name]
+        
+        if raw_data:
+            data = trace[()]
+        else:
+            data = np.array(trace['t'],dtype=float), np.array(trace['values'],dtype=float)  
+        
+        return data
 
-    def get_wait(self,name):
-        """Returns the wait paramteres: label, timeout, duration, and time out status.
+    @open_file('r')
+    def get_wait(self, name):
+        """Returns the wait parameters: label, timeout, duration, and time out status.
 
         Args:
             name (str): Name of the wait to get.
@@ -419,15 +547,15 @@ class Run(object):
         Returns:
             tuple: Tuple of the wait parameters.
         """
-        with h5py.File(self.h5_path,'r') as h5_file:
-            if not 'data' in h5_file:
-                raise Exception('The shot has no data group')
-            name=name.encode()
-            if not name in h5_file['data']['waits']['label']:
-                raise Exception('The wait \'%s\' does not exist'%name.decode())
-            name_index, =where(h5_file['data']['waits']['label']==name)[0]
-            return h5_file['data']['waits'][name_index]
+        if not 'data' in self.h5_file:
+            raise Exception('The shot has no data group')
+        name=name.encode()
+        if name not in self.h5_file['data']['waits']['label']:
+            raise Exception('The wait \'%s\' does not exist'%name.decode())
+        name_index, = np.where(self.h5_file['data']['waits']['label']==name)[0]
+        return self.h5_file['data']['waits'][name_index]
 
+    @open_file('r')
     def get_waits(self):
         """Returns the parameters of all waits in the experiment.
 
@@ -437,14 +565,14 @@ class Run(object):
         Returns:
             :obj:`numpy:numpy.ndarray`: Returns 2D structured numpy array of the waits and their parameters.
         """
-        with h5py.File(self.h5_path,'r') as h5_file:
-            if not 'data' in h5_file:
-                raise Exception('The shot has no data group')
-            if not 'waits' in h5_file['data']:
-                raise Exception('The shot has no waits')
-            return h5_file['data']['waits'][()]
-        
-    def get_result_array(self,group,name):
+        if 'data' not in self.h5_file:
+            raise Exception('The shot has no data group')
+        if 'waits' not in self.h5_file['data']:
+            raise Exception('The shot has no waits')
+        return self.h5_file['data']['waits'][()]
+
+    @open_file('r')        
+    def get_result_array(self, group, name):
         """Returns saved results data.
 
         Args:
@@ -458,13 +586,13 @@ class Run(object):
         Returns:
             :obj:`numpy:numpy.ndarray`: Numpy array of the saved data.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not group in h5_file['results']:
-                raise Exception('The result group \'%s\' does not exist'%group)
-            if not name in h5_file['results'][group]:
-                raise Exception('The result array \'%s\' does not exist'%name)
-            return array(h5_file['results'][group][name])
-            
+        if group not in self.h5_file['results']:
+            raise Exception('The result group \'%s\' does not exist'%group)
+        if name not in self.h5_file['results'][group]:
+            raise Exception('The result array \'%s\' does not exist'%name)
+        return np.array(self.h5_file['results'][group][name])
+
+    @open_file('r')            
     def get_result(self, group, name):
         """Retrieve result from prior calculation.
 
@@ -480,13 +608,13 @@ class Run(object):
             : Result with appropriate type, as determined by 
             :obj:`labscript-utils:labscript_utils.properties.get_attribute`.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not group in h5_file['results']:
-                raise Exception('The result group \'%s\' does not exist'%group)
-            if not name in h5_file['results'][group].attrs.keys():
-                raise Exception('The result \'%s\' does not exist'%name)
-            return get_attribute(h5_file['results'][group], name)
-            
+        if group not in self.h5_file['results']:
+            raise Exception('The result group \'%s\' does not exist'%group)
+        if name not in self.h5_file['results'][group].attrs.keys():
+            raise Exception('The result \'%s\' does not exist'%name)
+        return get_attribute(self.h5_file['results'][group], name)
+
+    @open_file('r')            
     def get_results(self, group, *names):
         """Return multiple results from the same group.
 
@@ -495,7 +623,7 @@ class Run(object):
         Args:
             group (str): Group to look in for the results. Typically the name of
                             the analysis script that created it.
-            \*names (str): Names of results to retrieve.
+            *names (str): Names of results to retrieve.
 
         Returns:
             list: List of the results, in the same order as specified by names.
@@ -504,8 +632,9 @@ class Run(object):
         results = []
         for name in names:
             results.append(self.get_result(group,name))
-        return results        
-            
+        return results
+
+    @open_file('r+')            
     def save_result(self, name, value, group=None, overwrite=True):
         """Save a result to the hdf5 file.
 
@@ -545,39 +674,40 @@ class Run(object):
             PermissionError: A `PermissionError` is raised if an attribute with
                 name `name` already exists but `overwrite` is set to `False`.
         """
-        if self.no_write:
-            msg = "Cannot save result; this instance is read-only."
-            raise PermissionError(msg)
-        with h5py.File(self.h5_path,'a') as h5_file:
-            if not group:
-                if self.group is None:
-                    msg = """Cannot save result; no default group set. Either
-                        specify a value for this method's optional group
-                        argument, or set a default value using the set_group()
-                        method."""
-                    raise ValueError(dedent(msg))
-                # Save to analysis results group by default
-                group = 'results/' + self.group
-            elif not group in h5_file:
-                # Create the group if it doesn't exist
-                h5_file.create_group(group) 
-            if name in h5_file[group].attrs and not overwrite:
-                msg = """Cannot save result; group '{group}' already has
-                    attribute '{name}' and overwrite is set to False. Set
-                    overwrite=True to overwrite the existing value.""".format(
-                        group=group,
-                        name=name,
-                    )
-                raise PermissionError(dedent(msg))
-            set_attributes(h5_file[group], {name: value})
-            
-        if spinning_top:
-            if self.h5_path not in _updated_data:
-                _updated_data[self.h5_path] = {}
-            if group.startswith('results'):
-                toplevel = group.replace('results/', '', 1)
-                _updated_data[self.h5_path][toplevel, name] = value
+        # lazy import here so they get updated values from analysis subprocess
+        from lyse.utils.worker import spinning_top, _updated_data
 
+        if not group:
+            if self.group is None:
+                msg = """Cannot save result; no default group set. Either
+                    specify a value for this method's optional group
+                    argument, or set a default value using the set_group()
+                    method."""
+                raise ValueError(dedent(msg))
+            # Save to analysis results group by default
+            group = 'results/' + self.group
+        elif group not in self.h5_file:
+            # Create the group if it doesn't exist
+            self.h5_file.create_group(group) 
+        if name in self.h5_file[group].attrs and not overwrite:
+            msg = """Cannot save result; group '{group}' already has
+                attribute '{name}' and overwrite is set to False. Set
+                overwrite=True to overwrite the existing value.""".format(
+                    group=group,
+                    name=name,
+                )
+            raise PermissionError(dedent(msg))
+        set_attributes(self.h5_file[group], {name: value})
+
+        if spinning_top:
+            # The lyse dataframe holds the attributes of the groups directly under
+            # 'data' and 'results', with the values as they are read back from the file.
+            group_path = group.strip('/').split('/')
+            if len(group_path) == 2 and group_path[0] in ('data', 'results'):
+                row_data = _updated_data.setdefault(self.h5_path, {})
+                row_data[group_path[1], name] = get_attribute(self.h5_file[group], name)
+
+    @open_file('r+')
     def save_result_array(self, name, data, group=None, 
                           overwrite=True, keep_attrs=False, **kwargs):
         """Save an array of data to the hdf5 h5 file.
@@ -607,6 +737,7 @@ class Run(object):
             keep_attrs (bool, optional): Whether or not to keep the dataset's
                 attributes when overwriting it, i.e. if the dataset already
                 existed. Defaults to `False`.
+            **kwargs: Optional kwargs passed directly to h5_file.create_dataset()
 
         Raises:
             PermissionError: A `PermissionError` is raised if `self.no_write` is
@@ -617,49 +748,46 @@ class Run(object):
             PermissionError: A `PermissionError` is raised if a dataset with
                 name `name` already exists but `overwrite` is set to `False`.
         """
-        if self.no_write:
-            msg = "Cannot save result; this instance is read-only."
-            raise PermissionError(msg)
-        with h5py.File(self.h5_path, 'a') as h5_file:
-            attrs = {}
-            if not group:
-                if self.group is None:
-                    msg = """Cannot save result; no default group set. Either
-                        specify a value for this method's optional group
-                        argument, or set a default value using the set_group()
-                        method."""
-                    raise ValueError(dedent(msg))
-                # Save dataset to results group by default
-                group = 'results/' + self.group
-            elif not group in h5_file:
-                # Create the group if it doesn't exist
-                h5_file.create_group(group) 
-            if name in h5_file[group]:
-                if overwrite:
-                    # Overwrite if dataset already exists
-                    if keep_attrs:
-                        attrs = dict(h5_file[group][name].attrs)
-                    del h5_file[group][name]
-                else:
-                    msg = """Cannot save result; group '{group}' already has
-                        dataset '{name}' and overwrite is set to False. Set
-                        overwrite=True to overwrite the existing
-                        value.""".format(
-                            group=group,
-                            name=name,
-                        )
-                    raise PermissionError(dedent(msg))
-            h5_file[group].create_dataset(name, data=data, **kwargs)
-            for key, val in attrs.items():
-                h5_file[group][name].attrs[key] = val
+        attrs = {}
+        if not group:
+            if self.group is None:
+                msg = """Cannot save result; no default group set. Either
+                    specify a value for this method's optional group
+                    argument, or set a default value using the set_group()
+                    method."""
+                raise ValueError(dedent(msg))
+            # Save dataset to results group by default
+            group = 'results/' + self.group
+        elif group not in self.h5_file:
+            # Create the group if it doesn't exist
+            self.h5_file.create_group(group) 
+        if name in self.h5_file[group]:
+            if overwrite:
+                # Overwrite if dataset already exists
+                if keep_attrs:
+                    attrs = dict(self.h5_file[group][name].attrs)
+                del self.h5_file[group][name]
+            else:
+                msg = """Cannot save result; group '{group}' already has
+                    dataset '{name}' and overwrite is set to False. Set
+                    overwrite=True to overwrite the existing
+                    value.""".format(
+                        group=group,
+                        name=name,
+                    )
+                raise PermissionError(dedent(msg))
+        self.h5_file[group].create_dataset(name, data=data, **kwargs)
+        for key, val in attrs.items():
+            self.h5_file[group][name].attrs[key] = val
 
-    def get_traces(self, *names):
+    @open_file('r')
+    def get_traces(self, *names,):
         """Retrieve multiple data traces.
 
         Iteratively calls :obj:`get_trace`.
 
         Args:
-            \*names (str): Names of traces to retrieve
+            *names (str): Names of traces to retrieve
 
         Returns:
             list: List of numpy arrays.
@@ -668,7 +796,8 @@ class Run(object):
         for name in names:
             traces.extend(self.get_trace(name))
         return traces
-             
+
+    @open_file('r')             
     def get_result_arrays(self, group, *names):
         """Retrieve multiple result arrays from the same group.
 
@@ -677,7 +806,7 @@ class Run(object):
 
         Args:
             group (str): Group to obtain the results from.
-            \*names (str): Result names to retrieve.
+            *names (str): Result names to retrieve.
 
         Returns:
             list: List of results.
@@ -686,7 +815,8 @@ class Run(object):
         for name in names:
             results.append(self.get_result_array(group, name))
         return results
-        
+
+    @open_file('r+')        
     def save_results(self, *args, **kwargs):
         """Save multiple results to the hdf5 file.
 
@@ -718,7 +848,8 @@ class Run(object):
         values = args[1::2]
         for name, value in zip(names, values):
             self.save_result(name, value, **kwargs)
-            
+
+    @open_file('r+')            
     def save_results_dict(self, results_dict, uncertainties=False, **kwargs):
         """Save results dictionary.
 
@@ -740,6 +871,7 @@ class Run(object):
                 self.save_result(name, value[0], **kwargs)
                 self.save_result('u_' + name, value[1], **kwargs)
 
+    @open_file('r+')
     def save_result_arrays(self, *args, **kwargs):
         """Save multiple result arrays.
 
@@ -757,8 +889,9 @@ class Run(object):
         values = args[1::2]
         for name, value in zip(names, values):
             self.save_result_array(name, value, **kwargs)
-    
-    def get_image(self,orientation,label,image):
+
+    @open_file('r')    
+    def get_image(self, orientation, label, image):
         """Get previously saved image from the h5 file.
 
         h5 path to saved image is `/images/orientation/label/image`
@@ -774,18 +907,18 @@ class Run(object):
         Returns:
             :obj:`numpy:numpy.ndarray`: 2-D image array.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not 'images' in h5_file:
-                raise Exception('File does not contain any images')
-            if not orientation in h5_file['images']:
-                raise Exception('File does not contain any images with orientation \'%s\''%orientation)
-            if not label in h5_file['images'][orientation]:
-                raise Exception('File does not contain any images with label \'%s\''%label)
-            if not image in h5_file['images'][orientation][label]:
-                raise Exception('Image \'%s\' not found in file'%image)
-            return array(h5_file['images'][orientation][label][image])
-    
-    def get_images(self,orientation,label, *images):
+        if 'images' not in self.h5_file:
+            raise Exception('File does not contain any images')
+        if orientation not in self.h5_file['images']:
+            raise Exception('File does not contain any images with orientation \'%s\''%orientation)
+        if label not in self.h5_file['images'][orientation]:
+            raise Exception('File does not contain any images with label \'%s\''%label)
+        if image not in self.h5_file['images'][orientation][label]:
+            raise Exception('Image \'%s\' not found in file'%image)
+        return np.array(self.h5_file['images'][orientation][label][image])
+
+    @open_file('r')    
+    def get_images(self, orientation, label, *images):
         """Get multiple saved images from orientation and label.
 
         Iteratively calls :obj:`self.get_image(orientation,label,image) <get_image>` for
@@ -803,7 +936,27 @@ class Run(object):
         for image in images:
             results.append(self.get_image(orientation,label,image))
         return results
-        
+
+    @open_file('r')
+    def get_images_dict(self, orientation, label, *images):
+        """Get multiple saved images from orientation and label.
+
+        Iteratively calls :obj:`self.get_image(orientation,label,image) <get_image>` for
+        each image argument.
+
+        Args:
+            orientation (str): Orientation label of saved images.
+            label (str): Label of saved images.
+            *images (str): Collection of images to return
+
+        Returns:
+            :obj:`dict` of :obj:`numpy:numpy.ndarray`: Dictionary of 2-D images.
+        """
+        results = self.get_images(orientation,label, *images)
+
+        return {k:v for k,v in zip(images, results)}
+
+    @open_file('r')
     def get_all_image_labels(self):
         """Return all existing images labels in the h5 file.
 
@@ -811,11 +964,11 @@ class Run(object):
             dict: Dictionary of the form `{orientation:[label1,label2]}`
         """
         images_list = {}
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            for orientation in h5_file['/images'].keys():
-                images_list[orientation] = list(h5_file['/images'][orientation].keys())               
-        return images_list                
-    
+        for orientation in self.h5_file['/images'].keys():
+            images_list[orientation] = list(self.h5_file['/images'][orientation].keys())               
+        return images_list
+
+    @open_file('r')    
     def get_image_attributes(self, orientation):
         """Return the attributes of a saved orientation image group.
 
@@ -827,49 +980,40 @@ class Run(object):
         Returns:
             dict: Dictionary of attributes and their values.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if not 'images' in h5_file:
-                raise Exception('File does not contain any images')
-            if not orientation in h5_file['images']:
-                raise Exception('File does not contain any images with orientation \'%s\''%orientation)
-            return get_attributes(h5_file['images'][orientation])
+        if 'images' not in self.h5_file:
+            raise Exception('File does not contain any images')
+        if orientation not in self.h5_file['images']:
+            raise Exception('File does not contain any images with orientation \'%s\''%orientation)
+        return get_attributes(self.h5_file['images'][orientation])
 
-    def get_globals(self,group=None):
+    @open_file('r')
+    def get_globals(self):
         """Get globals from the shot.
+
+        Returns:
+            dict: Dictionary of globals and their values.
+        """
+        return get_shot_globals(self.h5_file)
+
+    @open_file('r')
+    def get_globals_raw(self, group=None):
+        """Get the raw global values from the shot.
 
         Args:
             group (str, optional): If `None`, return all global variables.
                 If defined, only return globals from `group`.
 
         Returns:
-            dict: Dictionary of globals and their values.
-        """
-        if not group:
-            with h5py.File(self.h5_path, 'r') as h5_file:
-                return dict(h5_file['globals'].attrs)
-        else:
-            try:
-                with h5py.File(self.h5_path, 'r') as h5_file:
-                    return dict(h5_file['globals'][group].attrs)
-            except KeyError:
-                return {}
-
-    def get_globals_raw(self, group=None):
-        """Get the raw global values from the shot.
-
-        Args:
-            group (str, optional): If `None`, return all global variables.
-                If defined, only return globals from `group`. 
+            dict: Dictionary of raw globals and their values
         """
         globals_dict = {}
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            if group == None:
-                for obj in h5_file['globals'].values():
-                    temp_dict = dict(obj.attrs)
-                    for key, val in temp_dict.items():
-                        globals_dict[key] = val
-            else:
-                globals_dict = dict(h5_file['globals'][group].attrs)
+        if group == None:
+            for obj in self.h5_file['globals'].values():
+                temp_dict = dict(obj.attrs)
+                for key, val in temp_dict.items():
+                    globals_dict[key] = val
+        else:
+            globals_dict = dict(self.h5_file['globals'][group].attrs)
         return globals_dict
         
     # def iterable_globals(self, group=None):
@@ -894,27 +1038,34 @@ class Run(object):
             # # else:
                 # # print global_name + ' is not iterable.'
             # return raw_globals
-            
+
+    @open_file('r')            
     def get_globals_expansion(self):
         """Get the expansion type of each global.
 
         This will skip global variables that do not have
         an expansion.
 
+        Args:
+            h5_file (h5py.File, optional): Allows passing in a handle
+                to an already opened h5 file. If None, will open in
+                read only mode and close after operation.
+
         Returns:
             dict: Dcitionary of globals with their expansion type.
         """
         expansion_dict = {}
         def append_expansion(name, obj):
-            if 'expansion' in name:
+            if name.split('/')[-1] == 'expansion':
                 temp_dict = dict(obj.attrs)
                 for key, val in temp_dict.items():
                     if val:
                         expansion_dict[key] = val
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            h5_file['globals'].visititems(append_expansion)
+        
+        self.h5_file['globals'].visititems(append_expansion)
         return expansion_dict
-                   
+
+    @open_file('r')                   
     def get_units(self, group=None):
         """Get the units of globals.
 
@@ -945,41 +1096,38 @@ class Run(object):
         # Define method that when applied to an hdf5 group adds all of its
         # globals and units to the units dict.
         def append_units(name, obj):
-            if 'units' in name:
+            if name.split('/')[-1] == 'units':
                 units.update(dict(obj.attrs))
         try:
-            with h5py.File(self.h5_path, 'r') as h5_file:
-                h5_file[path].visititems(append_units)
+            self.h5_file[path].visititems(append_units)
         except KeyError:
             pass
         return units
 
+    @open_file('r')
     def globals_groups(self):
         """Get names of all the globals groups.
 
         Returns:
             list: List of global group names.
         """
-        with h5py.File(self.h5_path, 'r') as h5_file:
-            try:
-                return list(h5_file['globals'].keys())
-            except KeyError:
-                return []   
+        try:
+            return list(self.h5_file['globals'].keys())
+        except KeyError:
+            return []
                 
-    def globals_diff(self, other_run, group=None):
+    def globals_diff(self, other_run):
         """Take a diff between this run and another run.
 
-        This calls :obj:`globals_diff(self, other_run, group) <globals_diff>`.
+        This calls :obj:`globals_diff(self, other_run) <globals_diff>`.
 
         Args:
             other_run (:obj:`Run`): Run to compare to.
-            group (str, optional): When `None` (default), compare all globals.
-                Otherwise only compare globals in `group`. 
 
         Returns:
             dict: Dictionary of different globals.
         """
-        return globals_diff(self, other_run, group)            
+        return globals_diff(self, other_run)            
     
         
 class Sequence(Run):
@@ -988,6 +1136,9 @@ class Sequence(Run):
 
         This is typically used to save results from a multi-shot analysis to
         an independent h5 file.
+
+        The `runs` attribute is a dictionary of read-only :obj:`Run` objects, one for
+        each run, keyed by file path.
 
         Args:
             h5_path (str): Path to h5 file to save to. If file does not exist,
@@ -1067,58 +1218,3 @@ class Sequence(Run):
             Not implemented, but could be.
         """
         raise NotImplementedError('If you want to use this feature please ask me to implement it! -Chris')     
-
-
-def figure_to_clipboard(figure=None, **kwargs):
-    """Copy a matplotlib figure to the clipboard as a png. 
-
-    If figure is None,
-    the current figure will be copied. Copying the figure is implemented by
-    calling figure.savefig() and then copying the image data from the
-    resulting file. If bbox_inches keyword arg is not provided,
-    bbox_inches='tight' will be used.
-
-    Args:
-        figure (:obj:`matplotlib:matplotlib.figure`, optional): 
-            Figure to copy to the clipboard. If `None`, copies the current figure.
-        **kwargs: Passed to `figure.savefig()` as kwargs.
-    """
-    
-    import matplotlib.pyplot as plt
-    from zprocess import start_daemon
-    import tempfile
-
-    if not 'bbox_inches' in kwargs:
-        kwargs['bbox_inches'] = 'tight'
-               
-    if figure is None:
-        figure = plt.gcf()
-
-    with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
-        tempfile_name = f.name
-
-    figure.savefig(tempfile_name, **kwargs)
-
-    tempfile2clipboard = os.path.join(LYSE_DIR, 'tempfile2clipboard.py')
-    start_daemon([sys.executable, tempfile2clipboard, '--delete', tempfile_name])
-
-
-def register_plot_class(identifier, cls):
-    if not spinning_top:
-        msg = """Warning: lyse.register_plot_class has no effect on scripts not run with
-            the lyse GUI.
-            """
-        sys.stderr.write(dedent(msg))
-    _plot_classes[identifier] = cls
-
-def get_plot_class(identifier):
-    return _plot_classes.get(identifier, None)
-
-def delay_results_return():
-    global _delay_flag
-    if not spinning_top:
-        msg = """Warning: lyse.delay_results_return has no effect on scripts not run 
-            with the lyse GUI.
-            """
-        sys.stderr.write(dedent(msg))
-    _delay_flag = True

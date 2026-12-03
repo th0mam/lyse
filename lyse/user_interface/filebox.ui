@@ -14,71 +14,7 @@
    <string>Form</string>
   </property>
   <property name="styleSheet">
-   <string notr="true">QPushButton {
-     border: none;
-     padding: 4px;
- }
-
-QPushButton:hover {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #f6f7fa, stop: 1 #dadbde);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
- QPushButton:pressed {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #dadbde, stop: 1 #f6f7fa);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QPushButton:checked {
-     background-color: #dadbde;
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QPushButton:hover:checked {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #dadbde, stop: 1 #f6f7fa);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QToolButton {
-     border: none;
-     padding: 2px;
- }
-
-QToolButton:hover {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #f6f7fa, stop: 1 #dadbde);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
- QToolButton:pressed {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #dadbde, stop: 1 #f6f7fa);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QToolButton:checked {
-     background-color: #dadbde;
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QToolButton:hover:checked {
-     background-color: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
-                                       stop: 0 #dadbde, stop: 1 #f6f7fa);
-     border: 1px solid #8f8f91;
-     border-radius: 3px;
- }
-
-QGroupBox
+   <string notr="true">QGroupBox
 {
     font-weight: bold;
 }</string>
@@ -120,38 +56,45 @@ QGroupBox
            <number>6</number>
           </property>
           <item>
-           <widget class="QPushButton" name="pushButton_analysis_running">
+           <widget class="QToolButton" name="pushButton_analysis_running">
+            <property name="toolTip">
+             <string>Pause or resume analysis</string>
+            </property>
             <property name="text">
-             <string>Analysis running</string>
+             <string>Pause</string>
             </property>
             <property name="icon">
              <iconset>
-              <normaloff>:/qtutils/fugue/control.png</normaloff>:/qtutils/fugue/control.png</iconset>
+              <normaloff>:/qtutils/fugue/control-pause.png</normaloff>:/qtutils/fugue/control-pause.png</iconset>
             </property>
             <property name="checkable">
+             <bool>true</bool>
+            </property>
+            <property name="toolButtonStyle">
+             <enum>Qt::ToolButtonTextBesideIcon</enum>
+            </property>
+            <property name="autoRaise">
              <bool>true</bool>
             </property>
            </widget>
           </item>
           <item>
-           <widget class="QPushButton" name="pushButton_mark_as_not_done">
+           <widget class="QToolButton" name="pushButton_abort">
+            <property name="toolTip">
+             <string>Interrupt the analysis routine that is running and pause analysis</string>
+            </property>
             <property name="text">
-             <string>Mark as not done</string>
+             <string>Abort</string>
             </property>
             <property name="icon">
              <iconset>
-              <normaloff>:/qtutils/fugue/arrow-curve-180.png</normaloff>:/qtutils/fugue/arrow-curve-180.png</iconset>
+              <normaloff>:/qtutils/fugue/cross-octagon.png</normaloff>:/qtutils/fugue/cross-octagon.png</iconset>
             </property>
-           </widget>
-          </item>
-          <item>
-           <widget class="QPushButton" name="pushButton_run_multishot_analysis">
-            <property name="text">
-             <string>Run multishot analysis</string>
+            <property name="toolButtonStyle">
+             <enum>Qt::ToolButtonTextBesideIcon</enum>
             </property>
-            <property name="icon">
-             <iconset>
-              <normaloff>:/qtutils/fugue/arrow-curve.png</normaloff>:/qtutils/fugue/arrow-curve.png</iconset>
+            <property name="autoRaise">
+             <bool>true</bool>
             </property>
            </widget>
           </item>
@@ -199,6 +142,9 @@ QGroupBox
              <iconset>
               <normaloff>:/qtutils/fugue/plus.png</normaloff>:/qtutils/fugue/plus.png</iconset>
             </property>
+            <property name="autoRaise">
+             <bool>true</bool>
+            </property>
            </widget>
           </item>
           <item>
@@ -213,19 +159,28 @@ QGroupBox
              <iconset>
               <normaloff>:/qtutils/fugue/minus.png</normaloff>:/qtutils/fugue/minus.png</iconset>
             </property>
+            <property name="autoRaise">
+             <bool>true</bool>
+            </property>
            </widget>
           </item>
           <item>
-           <widget class="QPushButton" name="pushButton_edit_columns">
+           <widget class="QToolButton" name="pushButton_mark_as_not_done">
             <property name="toolTip">
-             <string>Edit which columns are displayed</string>
+             <string>Mark the selected shots as not analysed, so that single-shot analysis runs on them again</string>
             </property>
             <property name="text">
-             <string>Columns...</string>
+             <string>Re-run selected</string>
             </property>
             <property name="icon">
              <iconset>
-              <normaloff>:/qtutils/fugue/table--pencil.png</normaloff>:/qtutils/fugue/table--pencil.png</iconset>
+              <normaloff>:/qtutils/fugue/arrow-curve-180.png</normaloff>:/qtutils/fugue/arrow-curve-180.png</iconset>
+            </property>
+            <property name="toolButtonStyle">
+             <enum>Qt::ToolButtonTextBesideIcon</enum>
+            </property>
+            <property name="autoRaise">
+             <bool>true</bool>
             </property>
            </widget>
           </item>
@@ -241,6 +196,26 @@ QGroupBox
              </size>
             </property>
            </spacer>
+          </item>
+          <item>
+           <widget class="QToolButton" name="pushButton_edit_columns">
+            <property name="toolTip">
+             <string>Edit which columns are displayed</string>
+            </property>
+            <property name="text">
+             <string>Columns...</string>
+            </property>
+            <property name="icon">
+             <iconset>
+              <normaloff>:/qtutils/fugue/table--pencil.png</normaloff>:/qtutils/fugue/table--pencil.png</iconset>
+            </property>
+            <property name="toolButtonStyle">
+             <enum>Qt::ToolButtonTextBesideIcon</enum>
+            </property>
+            <property name="autoRaise">
+             <bool>true</bool>
+            </property>
+           </widget>
           </item>
          </layout>
         </item>
